@@ -58,6 +58,8 @@
 // 控制口输出包含屏幕电源、马达、功放及可选音频选路，其他位保留为输入。
 #define CFG_P0_PMIC_OUT_MASK (CFG_PIN_VCOM_CTRL | CFG_PIN_PWRUP | CFG_PIN_WAKEUP)
 #define TPS_ANSWER_TIMEOUT_US 200000
+#define TPS_SLEEP_AFTER_US 500000  // 关轨时序约 81ms，放电 100ms，实测约 230ms 才全部结束
+#define TPS_SLEEP_MIN_US 50000
 #define CFG_P0_BASE_OUT_MASK (CFG_P0_PMIC_OUT_MASK | CFG_PIN_MOTOR | CFG_PIN_PA_EN | CFG_PIN_CAM_SCR)
 
 /* Port1：TP_RST/P14/关机脉冲为输出；P16=RTC_INT 等为输入 */
@@ -336,6 +338,78 @@ static esp_err_t tps_wait_awake(void) {
     return err;
 }
 
+/*
+ * 关轨后先停在 STANDBY，放电结束再拉低 WAKEUP。若关轨时就拉低，芯片在放电结束时进入 SLEEP 并复位寄存器；
+ * 下一次上电正好赶上这一刻，PWRUP 的上升沿会丢失，电源轨不启动。手册 8.3.1、8.4.4：WAKEUP 保持高时，
+ * 放电期间的 PWRUP 上升沿会在关轨时序之后执行。
+ * 锁次序：s_rest_mu → output → I2C。
+ */
+static StaticSemaphore_t s_rest_mu_storage;
+static SemaphoreHandle_t s_rest_mu;
+static esp_timer_handle_t s_rest_timer;
+static bool s_rest_due = false;
+static int64_t s_slept_at = -TPS_SLEEP_MIN_US;
+
+static void tps_rest_expired(void* arg) {
+    (void)arg;
+    xSemaphoreTake(s_rest_mu, portMAX_DELAY);
+    if (s_rest_due) {
+        s_rest_due = false;
+        uint8_t p0 = 0;
+        if (s_ioexp_ok && pca9555_read_input_ex(s_ioexp_port, CFG_PORT_CTRL, &p0) == ESP_OK &&
+            (p0 & CFG_PIN_PWRGOOD) != 0) {
+            ESP_LOGW(TAG, "TPS rails still good after power-off");
+        }
+        output_update(CFG_PORT_CTRL, CFG_PIN_WAKEUP, 0);
+        s_slept_at = esp_timer_get_time();
+    }
+    xSemaphoreGive(s_rest_mu);
+}
+
+static bool tps_rest_init(void) {
+    if (s_rest_mu == NULL) {
+        s_rest_mu = xSemaphoreCreateMutexStatic(&s_rest_mu_storage);
+    }
+    if (s_rest_timer == NULL) {
+        const esp_timer_create_args_t args = {.callback = tps_rest_expired, .name = "tps_rest"};
+        if (esp_timer_create(&args, &s_rest_timer) != ESP_OK) {
+            s_rest_timer = NULL;
+        }
+    }
+    return s_rest_timer != NULL;
+}
+
+// 返回后，到期回调不会再拉低 WAKEUP。
+static void tps_rest_cancel(void) {
+    if (!tps_rest_init()) {
+        return;
+    }
+    esp_timer_stop(s_rest_timer);
+    xSemaphoreTake(s_rest_mu, portMAX_DELAY);
+    s_rest_due = false;
+    const int64_t asleep = esp_timer_get_time() - s_slept_at;
+    xSemaphoreGive(s_rest_mu);
+    if (asleep < TPS_SLEEP_MIN_US) {
+        vTaskDelay(pdMS_TO_TICKS((TPS_SLEEP_MIN_US - asleep) / 1000) + 1);
+    }
+}
+
+// 返回 false 时由调用方立即拉低 WAKEUP。
+static bool tps_rest_start(void) {
+    if (!tps_rest_init()) {
+        return false;
+    }
+    esp_timer_stop(s_rest_timer);
+    xSemaphoreTake(s_rest_mu, portMAX_DELAY);
+    s_rest_due = true;
+    xSemaphoreGive(s_rest_mu);
+    if (esp_timer_start_once(s_rest_timer, TPS_SLEEP_AFTER_US) == ESP_OK) {
+        return true;
+    }
+    tps_rest_cancel();
+    return false;
+}
+
 static void sy7636a_wait_ms(unsigned ms) {
     // 100Hz tick 下 5ms 会被 pdMS_TO_TICKS 截为零，按实际时间保证最短等待。
     const int64_t deadline = esp_timer_get_time() + (int64_t)ms * 1000;
@@ -536,7 +610,8 @@ esp_err_t epd_board_adapter_pmic_enter_sleep(void) {
     if (s_sy_awake || s_pmic_type == EPD_PMIC_SY7636A) {
         return sy7636a_enter_sleep();
     }
-    // tip 的 poweroff 往往已把三脚拉低；SLEEP 过渡期勿再打 I2C，只补等待
+    tps_rest_cancel();
+    // poweroff 后若已过静置时间，三脚都已拉低；SLEEP 过渡期勿再打 I2C，只补等待
     output_lock();
     const ioexp_output_t* p0 = &s_outputs[CFG_PORT_CTRL];
     const bool already = p0->valid && ((p0->confirmed | p0->desired) & CFG_P0_PMIC_OUT_MASK) == 0;
@@ -1225,7 +1300,7 @@ static void epd_board_poweron_once(epd_ctrl_state_t* state) {
     ESP_LOGD(TAG, "TPS PowerOn ok vcom=%d mV", vcom);
 }
 
-static void epd_board_poweroff(epd_ctrl_state_t* state);
+static void panel_poweroff(epd_ctrl_state_t* state, bool sleep_now);
 
 static void epd_board_poweron(epd_ctrl_state_t* state) {
     if (!s_ioexp_ok) {
@@ -1233,13 +1308,15 @@ static void epd_board_poweron(epd_ctrl_state_t* state) {
         ESP_LOGE(TAG, "poweron skipped: no IO expander");
         return;
     }
+    tps_rest_cancel();
     // Initial attempt plus at most three complete power-cycle retries.
     for (int attempt = 0; attempt <= 3; ++attempt) {
         epd_board_poweron_once(state);
         if (s_pmic_ok) {
             return;
         }
-        epd_board_poweroff(state);
+        // 失败后让芯片完全睡下，清除故障位。
+        panel_poweroff(state, true);
         if (attempt < 3) {
             ESP_LOGW(TAG, "PMIC power-on retry %d/3", attempt + 1);
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -1254,7 +1331,7 @@ static void epd_board_measure_vcom(epd_ctrl_state_t* state) {
     ESP_LOGW(TAG, "measure_vcom not implemented");
 }
 
-static void epd_board_poweroff(epd_ctrl_state_t* state) {
+static void panel_poweroff(epd_ctrl_state_t* state, bool sleep_now) {
     s_pmic_ok = false;
     epd_ctrl_state_t mask = {
         .ep_stv = true,
@@ -1274,8 +1351,15 @@ static void epd_board_poweroff(epd_ctrl_state_t* state) {
     if (set_ctrl_with_pmic(state, &mask, CFG_PIN_VCOM_CTRL | CFG_PIN_PWRUP, 0) != ESP_OK) {
         return;
     }
+    if (!sleep_now && tps_rest_start()) {
+        return;
+    }
     vTaskDelay(1);
     set_ctrl_with_pmic(state, &mask, CFG_PIN_WAKEUP, 0);
+}
+
+static void epd_board_poweroff(epd_ctrl_state_t* state) {
+    panel_poweroff(state, false);
 }
 
 static float epd_board_ambient_temperature(void) {
