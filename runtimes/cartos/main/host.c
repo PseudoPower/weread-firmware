@@ -416,13 +416,58 @@ static void create_keys(const cart_sys_hal_t *sys)
     must(mod_keys_create(&cfg, &d.keys), "keys");
 }
 
+/* ---- 下拉菜单：有前光的机型才有 ---- */
+
+static void key(uint32_t k);
+
+static uint32_t pull_get(void *ctx, cart_ui_lvgl_pull_t what)
+{
+    (void)ctx;
+    switch (what) {
+    case CART_UI_LVGL_PULL_LIGHT:  return mod_settings_get(d.settings, CART_SETTING_LIGHT);
+    case CART_UI_LVGL_PULL_WARMTH:
+        return bsp_has_cap(BSP_CAP_FRONTLIGHT_WARM) ? mod_settings_get(d.settings, CART_SETTING_WARMTH) : CART_UI_LVGL_PULL_NONE;
+#if HOST_NETWORK
+    case CART_UI_LVGL_PULL_WIFI:   return mod_wifi_status(&d.wifi);
+#else
+    case CART_UI_LVGL_PULL_WIFI:   return CART_UI_LVGL_PULL_NONE;
+#endif
+    default:                       return 0u;
+    }
+}
+
+static void open_settings(void)
+{
+    if (mod_disk_is_lent(&d.disk)) {
+        key(CART_KEY_BACK); /* 与回桌面相同，由应用先问一次 */
+        return;
+    }
+    const char *front = cart_host_app_id(d.host);
+    if (!front || strcmp(front, "settings") != 0) (void)cart_host_request_switch(d.host, "settings", NULL, 0u);
+}
+
+static void pull_set(void *ctx, cart_ui_lvgl_pull_t what, uint32_t value)
+{
+    (void)ctx;
+    switch (what) {
+    case CART_UI_LVGL_PULL_LIGHT:    mod_settings_set(d.settings, d.host, CART_SETTING_LIGHT, value); break;
+    case CART_UI_LVGL_PULL_WARMTH:   mod_settings_set(d.settings, d.host, CART_SETTING_WARMTH, value); break;
+#if HOST_NETWORK
+    case CART_UI_LVGL_PULL_WIFI:     (void)mod_wifi_switch(&d.wifi, value != 0u); break; /* 忙时不理会 */
+#endif
+    case CART_UI_LVGL_PULL_SETTINGS: open_settings(); break;
+    default:                         break;
+    }
+}
+
 static void create_modules(void)
 {
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
     const cart_ui_lvgl_cfg_t ui = {
         .sys = large, .panel = cart_eink_panel(&d.eink, CART_UI_CAP_GRAY | CART_UI_CAP_TOUCH | CART_UI_CAP_SLOW), .font = d.font,
         .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true,
-        .status_bar = true, .full = {.load = d.cfg.load_full, .save = d.cfg.save_full}
+        .status_bar = true, .full = {.load = d.cfg.load_full, .save = d.cfg.save_full},
+        .pulldown = {.get = bsp_has_cap(BSP_CAP_FRONTLIGHT) ? pull_get : NULL, .set = pull_set}
     };
     must(cart_ui_lvgl_create(&ui, &d.ui), "interface");
 
@@ -603,6 +648,7 @@ void host_input(const bsp_input_event_t *event) { cart_eink_input_put(event, &d.
 
 static void key(uint32_t k)
 {
+    if (cart_ui_lvgl_pull_up(d.ui)) return; /* 下拉菜单开着时，按键只收起它 */
     /* 翻页键先给列表或书页，都不需要时再交给应用。 */
     if ((k == CART_KEY_PREV || k == CART_KEY_NEXT) && cart_ui_lvgl_turn(d.ui, k == CART_KEY_NEXT ? 1 : -1)) return;
     const cart_event_t ev = {.type = CART_EV_KEY, .target_app_gen = cart_host_app_gen(d.host), .arg0 = k};
@@ -611,6 +657,7 @@ static void key(uint32_t k)
 
 static void go_home(void)
 {
+    (void)cart_ui_lvgl_pull_up(d.ui);
     if (mod_disk_is_lent(&d.disk)) {
         key(CART_KEY_BACK); /* 由应用先问一次 */
         return;
@@ -710,6 +757,7 @@ bool host_panel_ready(void) { return cart_eink_ready(&d.eink); }
 void host_suspend(void)
 {
     if (d.suspended) return;
+    (void)cart_ui_lvgl_pull_up(d.ui);
     if (mod_disk_is_lent(&d.disk)) d.cfg.take_back_card(); /* 关机：让写入中的扇区写完 */
     close_files();
     if (d.speaker) (void)cart_speaker_rest(d.speaker, true);
