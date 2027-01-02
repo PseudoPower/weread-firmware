@@ -108,6 +108,7 @@ static struct {
     mod_settings_t      *settings;
     mod_timer_t         *timer;
     mod_keys_t          *keys;
+    paper_feel_t         feel;
     mod_power_t          power;
 #if HOST_NETWORK
     cart_esp32_hal_t     weread_hal;
@@ -383,23 +384,32 @@ static uint64_t unix_s(void)
 /* 划线与笔记的标识。 */
 static void random_id(uint8_t *out, size_t n) { esp_fill_random(out, n); }
 
-/* ---- 按键震动：何时震由 mod_keys 决定，各档的值在 paper_keys.c ---- */
+/* ---- 震动：按键由 mod_keys、点屏幕由 ui_lvgl 报告，何时震与各档的值在 paper_keys.c ---- */
 
-static void buzz(uint32_t level)
+static void buzz(void *ctx, const paper_buzz_t *how)
 {
-    if (level != 0u && level < PAPER_BUZZES) d.cfg.buzz(NULL, paper_buzz[level].strength, paper_buzz[level].ms);
+    (void)ctx;
+    d.cfg.buzz(NULL, how->strength, how->ms);
 }
+
+static uint32_t buzz_level(void) { return mod_settings_get(d.settings, CART_SETTING_HAPTIC); }
 
 static void felt(void *ctx)
 {
     (void)ctx;
-    buzz(mod_settings_get(d.settings, CART_SETTING_HAPTIC));
+    paper_feel_now(&d.feel, buzz_level());
+}
+
+static void tapped(void *ctx)
+{
+    (void)ctx;
+    paper_feel_tapped(&d.feel);
 }
 
 static void apply_setting(void *ctx, uint32_t id, uint32_t value)
 {
     if (id != CART_SETTING_HAPTIC) d.cfg.apply(ctx, id, value);
-    else if (d.settings) buzz(value); /* 换档时震一下供比较，启动时不震 */
+    else if (d.settings) paper_feel_now(&d.feel, value); /* 换档时震一下供比较，启动时不震 */
 }
 
 /* 见“输入”一节。 */
@@ -462,12 +472,14 @@ static void pull_set(void *ctx, cart_ui_lvgl_pull_t what, uint32_t value)
 
 static void create_modules(void)
 {
+    d.feel = (paper_feel_t){.buzz = buzz};
     const cart_sys_hal_t sys = cart_esp32_hal_interface(&d.hal), large = cart_esp32_hal_interface(&d.large);
     const cart_ui_lvgl_cfg_t ui = {
         .sys = large, .panel = cart_eink_panel(&d.eink, CART_UI_CAP_GRAY | CART_UI_CAP_TOUCH | CART_UI_CAP_SLOW), .font = d.font,
         .fallback = &cart_pixel_12, .icons = cart_source_icons(&d.source), .two_tone = true,
         .status_bar = true, .full = {.load = d.cfg.load_full, .save = d.cfg.save_full},
-        .pulldown = {.get = bsp_has_cap(BSP_CAP_FRONTLIGHT) ? pull_get : NULL, .set = pull_set}
+        .pulldown = {.get = bsp_has_cap(BSP_CAP_FRONTLIGHT) ? pull_get : NULL, .set = pull_set},
+        .touch = {.tapped = tapped}
     };
     must(cart_ui_lvgl_create(&ui, &d.ui), "interface");
 
@@ -762,6 +774,7 @@ void host_suspend(void)
     close_files();
     if (d.speaker) (void)cart_speaker_rest(d.speaker, true);
     d.suspended = true;
+    paper_feel_forget(&d.feel);
     mod_keys_cancel(d.keys);
     d.cfg.buzz(NULL, 0u, 0u);
 }
@@ -850,11 +863,13 @@ uint32_t host_step(void)
             host_notice("CartOS", "桌面无法运行，请重新开机。");
         }
     }
+    paper_feel_due(&d.feel, buzz_level()); /* 应用已收到这次点按；先震再画 */
     if (mod_files_tick(d.names)) more = true;
 #if HOST_NETWORK
     mod_wifi_tick(&d.wifi, d.host);
 #endif
     draw(&wait);
+    paper_feel_due(&d.feel, buzz_level()); /* 按住后开始连续动作的那一下 */
     const uint32_t due[] = {mod_timer_tick(d.timer), mod_settings_tick(d.settings), mod_audio_tick(d.audio), tick_power(),
                             mod_disk_tick(&d.disk, d.host), mod_keys_tick(d.keys),
                             d.speaker ? cart_speaker_rest(d.speaker, false) : UINT32_MAX};
