@@ -32,6 +32,15 @@ static void ApplyApSelection(wifi_config_t& config) {
     config.sta.bssid_set = false;
     memset(config.sta.bssid, 0, sizeof(config.sta.bssid));
     config.sta.channel = 0;
+    config.sta.threshold.rssi = 0;
+}
+
+// 从给出的频道找起，找到信号不弱于 weakest 的就连，不再扫完全部频道（约 2.4 秒）。
+// 那里没有时驱动会接着找其余频道。
+static void ApplyNearSelection(wifi_config_t& config, uint8_t channel, int8_t weakest) {
+    config.sta.scan_method = WIFI_FAST_SCAN;
+    config.sta.channel = channel;
+    config.sta.threshold.rssi = weakest;
 }
 
 esp_err_t WifiStation::ApplyWifiProfile() {
@@ -485,6 +494,10 @@ void WifiStation::StartConnect() {
     memcpy(wifi_config.sta.password, ap_record.password.data(),
            std::min(ap_record.password.size(), sizeof(wifi_config.sta.password)));
     ApplyApSelection(wifi_config);
+    if (ap_record.channel > 0) { // 刚扫到的，不必再扫一遍全部频道
+        ApplyNearSelection(wifi_config, static_cast<uint8_t>(ap_record.channel), 0);
+        near_first_ = true;
+    }
     // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。
     if (lp_paused_) return;
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
@@ -499,6 +512,18 @@ void WifiStation::StartConnect() {
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "STA connect skipped: %s", esp_err_to_name(err));
     }
+}
+
+void WifiStation::UseAnyChannel() {
+    if (!near_first_) return;
+    near_first_ = false;
+    last_channel_ = 0;
+    wifi_config_t config = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK) {
+        ApplyApSelection(config);
+        esp_wifi_set_config(WIFI_IF_STA, &config);
+    }
+    memset(&config, 0, sizeof(config));
 }
 
 bool WifiStation::TryGetApInfo(wifi_ap_record_t& ap_info) {
@@ -575,6 +600,11 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, i
             wifi_config_t cfg = {};
             if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK && cfg.sta.ssid[0] != '\0') {
                 ApplyApSelection(cfg);
+                // 信号比上次差很多时可能已换了地方，交给全频道选择挑最强的。
+                if (const uint8_t channel = this_->last_channel_; channel != 0) {
+                    ApplyNearSelection(cfg, channel, static_cast<int8_t>(std::max(this_->last_rssi_ - 12, -127)));
+                    this_->near_first_ = true;
+                }
                 if (this_->lp_paused_ || esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) return;
                 this_->reconnect_count_ = 0;
                 this_->scanning_ = false;
@@ -605,6 +635,7 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, i
         this_->HandleScanResult();
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
+        this_->UseAnyChannel();
         if (this_->reconnect_count_ < MAX_RECONNECT_COUNT) {
             this_->scanning_ = false;
             if (this_->on_connect_ && !this_->ssid_.empty()) {
@@ -638,6 +669,12 @@ void WifiStation::IpEventHandler(void* arg, esp_event_base_t /*event_base*/, int
     this_->ip_address_ = ip_address;
     ESP_LOGI(TAG, "Got IP: %s", this_->ip_address_.c_str());
     
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        this_->last_rssi_ = ap.rssi;
+        this_->last_channel_ = ap.primary;
+    }
+
     xEventGroupSetBits(this_->event_group_, WIFI_EVENT_CONNECTED);
     this_->scanning_ = false;
     if (this_->on_connected_) {

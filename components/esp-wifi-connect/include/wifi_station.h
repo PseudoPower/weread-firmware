@@ -95,6 +95,9 @@ private:
     esp_netif_t* station_netif_ = nullptr;
     std::atomic<bool> lp_paused_{false}; // 跨任务阻止暂停或停止后的后台连接
     std::atomic<bool> user_enabled_{true}; // 用户手动关闭优先于自动联网及待机恢复
+    std::atomic<uint8_t> last_channel_{0}; // 上次取得 IP 时 AP 所在的频道，0 为未知
+    std::atomic<int8_t> last_rssi_{0};     // 及当时的信号
+    bool near_first_ = false;    // 驱动里的配置只适合这一次连接，失败后须换回全频道选择
     bool fast_reconnect_on_start_ = false; // LP resume：STA_START 直 connect，跳过扫网
     enum class Trial : uint8_t { None, Leaving, Joining };
     std::atomic<Trial> trial_{Trial::None}; // TryConnect 期间自动联网停下
@@ -115,6 +118,7 @@ private:
     void UnbindStationEvents();
     void HandleScanResult();
     void StartConnect();
+    void UseAnyChannel();
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
     static void IpEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
 };
